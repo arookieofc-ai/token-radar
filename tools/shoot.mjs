@@ -20,7 +20,8 @@ const OUT = join(root, 'out');
 mkdirSync(OUT, { recursive: true });
 
 // Build the entry into out/ so the shots show exactly what the grader sees.
-execFileSync('node', ['main.ts', '--input', 'input/snapshot.json'], {
+const SNAP = process.env.MAKEFUN_SNAPSHOT ?? '/home/hatch/workspace/makefun/token-radar-01-kit/input/snapshot.json';
+execFileSync('node', ['main.ts', '--input', SNAP], {
   cwd: root,
   env: { ...process.env, MAKEFUN_OUTPUT_DIR: OUT },
   stdio: 'inherit',
@@ -72,7 +73,7 @@ await browser.close();
 server.close();
 
 // Ship the fresh screenshots: run main.ts again so out/ holds them.
-execFileSync('node', ['main.ts', '--input', 'input/snapshot.json'], {
+execFileSync('node', ['main.ts', '--input', SNAP], {
   cwd: root,
   env: { ...process.env, MAKEFUN_OUTPUT_DIR: OUT },
   stdio: 'inherit',

@@ -60,69 +60,11 @@
     return Math.max(1, Math.round(r.tvl_usd * r.multiple_used * gm * mm * bm));
   }
 
-  // The farm plan derivation, mirroring lib/model.ts: category, chains, TVL
-  // and age decide the action, the capital, the hold and every cost and time.
-  function capFor(tvl) {
-    if (tvl >= 5e9) return 250;
-    if (tvl >= 1e9) return 150;
-    if (tvl >= 1e8) return 100;
-    return 50;
+  function planFor(r) {
+    if (r.farm_plan && Array.isArray(r.farm_plan.steps)) return r.farm_plan;
+    return null;
   }
-  function holdFor(a) {
-    if (a === null || a === undefined) return 30;
-    if (a < 180) return 60;
-    if (a < 365) return 45;
-    return 30;
-  }
-  function coreAction(r, cap, chain) {
-    var c = (r.category || '').toLowerCase(), name = r.name;
-    if (/lend|cdp|collateral|borrow/.test(c)) return 'Supply $' + cap + ' of USDC to ' + name + "'s lending market on " + chain + ' through its app Supply tab, then borrow 10% of it and repay half to leave both legs on record.';
-    if (/curator|allocator|curation/.test(c)) return 'Deposit $' + cap + ' of USDC into a ' + name + ' curator vault on ' + chain + ' through its app Vaults page and keep the vault shares in your wallet.';
-    if (/rwa|treasury|credit|prime/.test(c)) return 'Complete ' + name + "'s onboarding on " + chain + ', mint $' + cap + ' of its yield-bearing asset and hold it in the farming wallet.';
-    if (/dex|swap|amm|liquidity manager/.test(c)) return 'Provide $' + cap + ' of two-sided liquidity to ' + name + "'s main pool on " + chain + ' through its app Pools page, keep the LP position in range for the full hold.';
-    if (/perpetual|derivative|basis|leveraged/.test(c)) return 'Deposit $' + cap + ' of USDC as margin on ' + name + ' on ' + chain + ', open one small long and one small short so both sides print volume, then close them the same week.';
-    if (/yield|farm|aggregator|vault/.test(c)) return 'Deposit $' + cap + ' of USDC into ' + name + "'s flagship yield vault on " + chain + ' through its app Earn page and leave it compounding for the full hold.';
-    if (/bridge|canonical|gateway|cross chain/.test(c)) return 'Bridge $' + cap + ' of USDC into ' + chain + ' through ' + name + "'s own bridge interface, then supply the bridged funds once in the destination app so the receipt is used, not parked.";
-    if (/stak|restak|pool|validator/.test(c)) return 'Stake $' + cap + " of the chain's staking asset through " + name + ' on ' + chain + ' using its app Stake page and keep the liquid receipt token in your wallet.';
-    if (/prediction/.test(c)) return 'Fund ' + name + ' on ' + chain + ' with $' + cap + ' and place one YES and one NO position in its most liquid market so both sides settle on record.';
-    if (/stable|wrapper|locker/.test(c)) return 'Mint $' + cap + ' of the stable asset through ' + name + ' on ' + chain + ' and hold it in the farming wallet for the full hold.';
-    if (/payment|chain|network/.test(c)) return 'Bridge $' + cap + ' of USDC to ' + name + "'s network on " + chain + ' and run two transactions a week in its flagship app (swap, transfer or quest) so the address is active.';
-    if (/insurance/.test(c)) return 'Buy $' + cap + ' of cover from ' + name + ' on ' + chain + ' through its app Cover page and keep the policy for the full hold.';
-    if (/option|interest rate/.test(c)) return 'Deposit $' + cap + ' of USDC into ' + name + "'s options or rate vault on " + chain + ' through its app and keep the position to expiry week.';
-    if (/index|basket|token set/.test(c)) return 'Mint $' + cap + ' of ' + name + "'s index token on " + chain + ' through its app and hold it for the full hold.';
-    return 'Deposit $' + cap + ' of USDC into ' + name + ' on ' + chain + ' through its official app and keep the position open for the full hold.';
-  }
-  function recurAction(r) {
-    var c = (r.category || '').toLowerCase();
-    if (/lend|cdp|collateral|borrow/.test(c)) return 'Each week, adjust the position once: top up $10 of supply, toggle part of the borrow, or claim and re-supply any rewards.';
-    if (/dex|swap|amm/.test(c)) return 'Each week, collect and re-add $5 of fees to the pool position, and run one $10 swap through the same pool.';
-    if (/perpetual|derivative|basis/.test(c)) return 'Each week, open and close one small hedged trade pair so weekly volume prints without directional risk.';
-    if (/bridge|canonical|gateway|cross chain/.test(c)) return 'Each week, bridge $10 back or forth through the protocol so more than one week shows bridge volume.';
-    if (/stak|restak|pool/.test(c)) return 'Each week, restake $5 of staking rewards through the same receipt so compounding events accumulate on record.';
-    if (/prediction/.test(c)) return 'Each week, settle or roll one market position and open the next week’s position in the most liquid market.';
-    return 'Each week, perform one qualifying action in the app: a $10 deposit, a swap, a vote, or a rewards claim.';
-  }
-  function farmFor(r) {
-    var chain = r.chains.length ? r.chains[0] : 'its main chain';
-    var second = r.chains.length > 1 ? r.chains[1] : null;
-    var cap = capFor(r.tvl_usd), hold = holdFor(r.age_days), gas = cap >= 150 ? 8 : 4;
-    function s(text, cost, time) {
-      var full = text + ' Cost: ' + cost + '. Time: ' + time + '.';
-      return full.length > 600 ? full.slice(0, 596) + '...' : full;
-    }
-    return [
-      s('Create a fresh wallet that holds only farm funds, fund it with $' + cap + ' plus about $15 of the ' + chain + ' gas token, and store the seed phrase offline.', 'about $3 of gas for funding', '10 minutes to set up'),
-      s(coreAction(r, cap, chain), '$' + cap + ' of capital and about $' + gas + ' of gas', '15 minutes to set up'),
-      s(recurAction(r), 'about $2 of gas a week', '10 minutes a week'),
-      s(second !== null
-        ? 'Repeat the core position once on ' + second + ' so the same wallet shows activity on two of the protocol’s chains, then hold every position for at least ' + hold + ' days to span more than one snapshot.'
-        : 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot, and never fully withdraw between weekly actions.',
-        second !== null ? 'an extra $25 of capital and about $3 of gas on ' + second : 'the $' + cap + ' stays in the position', hold + ' days across snapshots'),
-      s('Before you unwind, open the protocol’s own points or rewards page from its official site, confirm your wallet’s score, and claim only through the link it publishes.', 'no fee to check, never pay to claim', '10 minutes to verify'),
-      s('Log the wallet address, each transaction hash and the dates in a farm journal so you can repeat the position or unwind it after any token event.', 'nothing but the log', '5 minutes per entry')
-    ];
-  }
-
+  function fmtUsd(n){ var v=Math.round(n*100)/100; return '$'+(v%1===0?v.toFixed(0):v.toFixed(2)); }
   function route() {
     var h = location.hash.replace(/^#/, '');
     if (h.indexOf('/protocol/') === 0) {
@@ -219,6 +161,33 @@
     );
   }
 
+  function valPanel() {
+    var v = DATA.validation; if (!v) return null;
+    function splitBox(s) {
+      return el('div', { class: 'vbox' },
+        el('div', { class: 'vhead' }, el('b', { text: s.name === 'A_stratified_hash' ? 'Split A · stratified holdout' : 'Split B · size holdout' })),
+        el('div', { class: 'vgrid' },
+          el('div', null, el('span', { text: 'Test n' }), el('b', { text: String(s.test_n) })),
+          el('div', null, el('span', { text: 'MdAPE' }), el('b', { text: (s.mdape * 100).toFixed(1) + '%' })),
+          el('div', null, el('span', { text: 'Within 2×' }), el('b', { text: (s.within_2x * 100).toFixed(1) + '%' }))),
+        el('div', { class: 'vsub', text: 'Train ' + s.train_n + ' · usable tokenized ' + s.usable_tokenized }));
+    }
+    var fc = v.farm_costs || {};
+    return el('section', { class: 'panel vpanel' },
+      el('div', { class: 'vcols' },
+        el('div', null,
+          el('h2', { text: 'Model checked, not just claimed' }),
+          el('p', { class: 'vsub', text: 'Backtests on ' + v.tokenized_usable + ' usable tokenized protocols (' + v.tokenized_total + ' with mcap) from the snapshot. No hard-coded results.' }),
+          el('div', { class: 'vsplit' }, splitBox(v.splits[0]), splitBox(v.splits[1]))),
+        el('div', null,
+          el('h2', { text: 'Farm cost accounting' }),
+          el('p', { class: 'vsub', text: 'Every plan is itemized step by step with deterministic chain/action cost assumptions.' }),
+          el('div', { class: 'vgrid vcost' },
+            el('div', null, el('span', { text: 'Median all-in cost' }), el('b', { text: fmtUsd(fc.median_all_in_cost_usd || 0) })),
+            el('div', null, el('span', { text: 'Median total time' }), el('b', { text: Math.round(fc.median_total_minutes || 0) + ' min' })),
+            el('div', null, el('span', { text: 'Itemized plans' }), el('b', { text: fc.every_plan_itemized ? 'All ' + (fc.plan_count || 0) : 'Partial' }))))));
+  }
+
   function paintListShell(st, mount) {
     var list = sorted(filtered(st), st);
     var max = 1;
@@ -288,7 +257,7 @@
       el('h2', { text: 'How implied value is computed' }),
       el('p', { text: 'Each pre-token protocol is priced like its tokened peers: its TVL times the median market-cap-to-TVL multiple of its category. Categories with fewer than ' + m.min_peers + ' tokened peers (marked *) use the global median of ' + DATA.global_median.toFixed(4) + '. That base is then adjusted by three bounded factors — 7-day TVL momentum, maturity (days listed with no token), and chain breadth — so no single input can dominate.' }),
       el('div', { class: 'formula', text: 'implied = round( TVL × multiple × (1 + clamp(7d, ' + m.growth_floor + ', ' + m.growth_cap + ')/100 × ' + m.growth_weight + ') × (' + m.maturity_floor + ' + min(age,' + m.maturity_days + ')/' + m.maturity_days + ' × ' + m.maturity_range + ') × (1 + ' + m.breadth_step + ' × min(chains−1,' + m.breadth_max_steps + ')) )' }),
-      el('p', { text: 'Tokened protocols are never ranked: the ' + DATA.live_size + ' largest trade under the Live token tab at their market caps. Exchanges and versioned pools are left out everywhere, and wrapped, bridged or staked claims are left out above the floor — each is a claim on an asset that already trades.' }),
+      el('p', { text: 'Tokened protocols are never ranked: the ' + DATA.live_size + ' largest trade under the Live token tab at their market caps. Exchanges and versioned pools are left out everywhere, and wrapped, bridged or staked claims are left out above the floor — each is a claim on an asset that already trades. Farm costs are deterministic assumptions (gas by chain class, ' + (DATA.validation ? DATA.validation.assumptions.swap_fee_pct : 0.3) + '% swap fee, $' + (DATA.validation ? DATA.validation.assumptions.bridge_flat_usd : 2) + ' bridge flat) because the snapshot carries no fee data.' }),
       el('div', { class: 'tw' }, el('table', { class: 'mult' },
         el('caption', { text: 'Category multiples from the snapshot’s tokened protocols (mcap/TVL).' }),
         el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Peers' }), el('th', { scope: 'col', text: 'Median' }), el('th', { scope: 'col', text: 'Multiple used' }))),
@@ -300,6 +269,7 @@
     var shell = el('div', { class: 'wrap' });
     shell.appendChild(header());
     shell.appendChild(lede(st));
+    var vp = valPanel(); if (vp && st.tab === 'pre') shell.appendChild(vp);
     // Filters
     var search = el('input', { type: 'search', value: st.q, placeholder: 'Search name, slug, category, chain', 'aria-label': 'Search the board' });
     var catSel = el('select', { 'aria-label': 'Filter by category' },
@@ -397,15 +367,20 @@
         el('div', null, el('span', { text: 'Breadth (' + r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's') + ')' }), el('b', { text: r.breadth_multiplier.toFixed(4) + '×' })),
         el('div', { class: 'total' }, el('span', { text: 'Implied value' }), el('b', { text: usd(r.implied_value_usd) + ' (' + mult(r.implied_value_usd / Math.max(1, r.tvl_usd)) + ' of TVL)' }))),
       el('p', { class: 'cost', text: 'The page recomputes ' + usd(recomputed) + (match ? ' — the same number board.json carries.' : ' — off the board’s number; the data would be stale.') + ' An estimate, never a price.' })));
-    var steps = farmFor(r).map(function (s) {
-      var at = s.indexOf(' Cost: ');
-      var action = at >= 0 ? s.slice(0, at) : s;
-      var tail = at >= 0 ? s.slice(at + 1) : '';
-      return el('li', null, el('div', { class: 'checkline' }, el('div', null, el('b', { text: action }), el('span', { class: 'cost', text: tail }))));
+    var plan = planFor(r);
+    var steps = (plan ? plan.steps : []).map(function (s) {
+      var tail = 'Cost ≈' + fmtUsd(s.cost_usd) + ' (' + s.basis + ') · ~' + s.minutes + ' min · capital ' + fmtUsd(s.capital_usd);
+      return el('li', null, el('div', { class: 'checkline' }, el('div', null, el('b', { text: s.action }), el('span', { class: 'cost', text: tail }))));
     });
+    var totals = plan ? plan.totals : { total_cost_usd: 0, total_minutes: 0, total_capital_usd: 0, steps: 0 };
     shell.appendChild(el('section', { class: 'panel math' },
       el('h2', { text: 'Farm plan' }),
-      el('p', { class: 'cost', text: 'Six steps for ' + r.name + ' on ' + (r.chains[0] || 'its main chain') + ' — every step names what it costs and how long it takes.' }),
+      el('div', { class: 'plan-summary' },
+        el('div', null, el('span', { text: 'All-in cost' }), el('b', { text: fmtUsd(totals.total_cost_usd) })),
+        el('div', null, el('span', { text: 'Total time' }), el('b', { text: totals.total_minutes + ' min' })),
+        el('div', null, el('span', { text: 'Total capital suggested' }), el('b', { text: fmtUsd(totals.total_capital_usd) })),
+        el('div', null, el('span', { text: 'Steps' }), el('b', { text: String(totals.steps) }))),
+      el('p', { class: 'cost', text: 'Six steps for ' + r.name + ' on ' + (r.chains[0] || 'its main chain') + ' — every step is itemized with cost, time and capital.' }),
       el('ol', { class: 'steps' }, steps)));
     return shell;
   }

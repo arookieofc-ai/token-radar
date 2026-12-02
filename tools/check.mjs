@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { buildDossier } from '../vendor/makefun-board.ts';
 
 const out = process.argv[2] ?? join(new URL('.', import.meta.url).pathname, '..', 'out');
-const snap = JSON.parse(readFileSync(join(new URL('.', import.meta.url).pathname, '..', 'input', 'snapshot.json'), 'utf8'));
+const snapPath = process.env.MAKEFUN_SNAPSHOT ?? '/home/hatch/workspace/makefun/token-radar-01-kit/input/snapshot.json';
+const snap = JSON.parse(readFileSync(snapPath, 'utf8'));
 const failures = [];
 const ok = (name, cond, detail = '') => {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);

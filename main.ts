@@ -48,7 +48,7 @@ const destDir = flagValue('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output')
 
 // Score the snapshot; refuse to emit a board the gate would reject.
 const snapshot = parseSnapshot(readFileSync(snapshotPath, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+const { board, radar, validation } = buildRadar(snapshot);
 const problem = boardIssue(board, snapshot);
 if (problem !== null) {
   process.stderr.write(`token-radar: board rejected by the gate model: ${problem}\n`);
@@ -71,7 +71,7 @@ function copyDirFiles(from: string, to: string): string[] {
 }
 
 mkdirSync(destDir, { recursive: true });
-writeFileSync(join(destDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
+writeFileSync(join(destDir, 'board.json'), `${JSON.stringify({ rows: board, validation })}\n`);
 writeFileSync(join(destDir, 'data.js'), dataScript(radar));
 
 copyDirFiles(join(repoRoot, 'dashboard'), join(destDir, 'dashboard'));

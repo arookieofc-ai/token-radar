@@ -117,11 +117,57 @@ export interface MultipleRow {
   fallback: boolean;
 }
 
-/** A farm step: the action, what it costs, and how long it takes. */
+/** Cost assumptions declared once; snapshot carries no fee data. */
+export const COST_ASSUMPTIONS = {
+  gas_gwei: 20,
+  eth_usd: 3500,
+  swap_fee_pct: 0.3,
+  bridge_flat_usd: 2,
+  l2_gas_usd: 0.25,
+  eth_gas_usd: 14, // 0.004 ETH * $3500 at 20 gwei, rounded for deterministic text
+  evm_gas_usd: 3,
+} as const;
+
+export type ChainClass = 'eth' | 'l2' | 'other';
+
+export function chainClass(chain: string): ChainClass {
+  const c = chain.toLowerCase();
+  if (c === 'ethereum') return 'eth';
+  if (['base', 'arbitrum', 'optimism', 'polygon', 'bsc', 'avalanche', 'linea', 'scroll', 'zksync era', 'blast', 'mantle', 'mode', 'gnosis', 'fantom', 'celo', 'polygon zkevm'].includes(c)) return 'l2';
+  return 'other';
+}
+
+export function gasUsdForChain(chain: string): number {
+  const k = chainClass(chain);
+  return k === 'eth' ? COST_ASSUMPTIONS.eth_gas_usd : k === 'l2' ? COST_ASSUMPTIONS.l2_gas_usd : COST_ASSUMPTIONS.evm_gas_usd;
+}
+
+export function gasBasis(chain: string): string {
+  const k = chainClass(chain);
+  if (k === 'eth') return `Ethereum gas ≈0.004 ETH at ${COST_ASSUMPTIONS.gas_gwei} gwei ($${COST_ASSUMPTIONS.eth_gas_usd})`;
+  if (k === 'l2') return `L2 gas ≈$${COST_ASSUMPTIONS.l2_gas_usd.toFixed(2)} at ${COST_ASSUMPTIONS.gas_gwei} gwei equiv`;
+  return `chain gas ≈$${COST_ASSUMPTIONS.evm_gas_usd.toFixed(2)} est`;
+}
+
+/** A structured farm step with deterministic cost accounting. */
 export interface FarmStep {
-  text: string;
-  cost: string;
-  time: string;
+  action: string;
+  cost_usd: number;
+  minutes: number;
+  capital_usd: number;
+  basis: string;
+}
+
+export interface FarmPlanTotals {
+  total_cost_usd: number;
+  total_minutes: number;
+  total_capital_usd: number;
+  steps: number;
+}
+
+export interface StructuredFarmPlan {
+  steps: FarmStep[];
+  totals: FarmPlanTotals;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -155,7 +201,7 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
-/** The dashboard's compact view of one row. */
+/** Dashboard row carries structured farm plan + totals. */
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -175,6 +221,7 @@ export interface RadarRow {
   growth_multiplier: number;
   maturity_multiplier: number;
   breadth_multiplier: number;
+  farm_plan: StructuredFarmPlan;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value. */
@@ -186,6 +233,38 @@ export interface LiveRow {
   tvl_usd: number;
   mcap_usd: number | null;
   change_7d: number | null;
+}
+
+export interface ValidationCategory {
+  category: string;
+  test_n: number;
+  mdape: number;
+}
+
+export interface ValidationSplit {
+  name: 'A_stratified_hash' | 'B_size_top25';
+  description: string;
+  usable_tokenized: number;
+  train_n: number;
+  test_n: number;
+  mdape: number;
+  within_2x: number;
+  per_category: ValidationCategory[];
+}
+
+export interface FarmCostSummary {
+  plan_count: number;
+  median_all_in_cost_usd: number;
+  median_total_minutes: number;
+  every_plan_itemized: boolean;
+}
+
+export interface ValidationReport {
+  tokenized_total: number;
+  tokenized_usable: number;
+  splits: [ValidationSplit, ValidationSplit];
+  farm_costs: FarmCostSummary;
+  assumptions: typeof COST_ASSUMPTIONS;
 }
 
 /** Everything the dashboard needs: the board, the live set, the model it runs. */
@@ -203,6 +282,7 @@ export interface RadarData {
   multiples: MultipleRow[];
   rows: RadarRow[];
   live: LiveRow[];
+  validation: ValidationReport;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -222,6 +302,21 @@ function medianOf(values: number[]): number {
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+
+/** Stable FNV-1a 32-bit hash for deterministic split. */
+export function fnv1a(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function isUsableTokenized(p: SnapshotProtocol): boolean {
+  return p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0;
+}
 
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -388,16 +483,35 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       breadth_multiplier: round4(s.s.breadthMult),
       age_days: s.s.age,
     },
-    farm_steps: farmSteps(s.p, s.s.age).map(stepText),
+    farm_steps: farmPlan(s.p, s.s.age).steps.map(stepText),
   }));
 }
 
-/** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
+/** Round USD to cents deterministically for display/text. */
+function usd2(n: number): string {
+  const v = Math.round(n * 100) / 100;
+  return Number.isInteger(v) ? `$${v}` : `$${v.toFixed(2)}`;
+}
+
+/** A farm step as one string: action plus cost, time, capital and basis within 20..600 chars. */
 export function stepText(step: FarmStep): string {
-  let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
+  let s = `${step.action} — cost ≈${usd2(step.cost_usd)} (${step.basis}), ~${step.minutes} min, capital ${usd2(step.capital_usd)}.`;
   if (s.length > 600) s = `${s.slice(0, 596)}...`;
   if (s.length < 20) s = `${s} Hold the position and check the protocol's own page.`;
   return s;
+}
+
+export function planTotals(steps: FarmStep[]): FarmPlanTotals {
+  let cost = 0;
+  let minutes = 0;
+  let capital = 0;
+  for (const s of steps) { cost += s.cost_usd; minutes += s.minutes; capital += s.capital_usd; }
+  return {
+    total_cost_usd: Math.round(cost * 100) / 100,
+    total_minutes: minutes,
+    total_capital_usd: Math.round(capital * 100) / 100,
+    steps: steps.length,
+  };
 }
 
 /** The first chain a protocol names, or a neutral phrase. */
@@ -480,50 +594,71 @@ function recurringAction(p: SnapshotProtocol): string {
 }
 
 /**
- * A protocol's farm plan: six steps derived from its own record (category,
- * chains, TVL, age) — the action names where it happens, and every step
- * carries what it costs and how long it takes. No name is special-cased.
+ * A protocol's farm plan: six structured steps derived from its own record.
+ * Costs are deterministic constants by chain class/action (snapshot has no fees).
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const second = secondChainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const gas = capital >= 150 ? 8 : 4;
+  const g1 = gasUsdForChain(chain);
+  const g2 = second ? gasUsdForChain(second) : 0;
+  const swapFee = Math.round(capital * COST_ASSUMPTIONS.swap_fee_pct) / 100;
+  const coreCost = Math.round((g1 + swapFee) * 100) / 100;
+  const weeklyGas = Math.round(g1 * 100) / 100;
+  const bridgeCost = second ? Math.round((COST_ASSUMPTIONS.bridge_flat_usd + g2) * 100) / 100 : 0;
   return [
     {
-      text: `Create a fresh wallet that holds only farm funds, fund it with $${capital} plus about $15 of the ${chain} gas token, and store the seed phrase offline.`,
-      cost: 'about $3 of gas for funding',
-      time: '10 minutes to set up',
+      action: `Create a fresh wallet that holds only farm funds, fund it with $${capital} plus gas on ${chain}, and store the seed phrase offline`,
+      cost_usd: Math.round(g1 * 100) / 100,
+      minutes: 10,
+      capital_usd: capital,
+      basis: gasBasis(chain),
     },
     {
-      text: coreAction(p, capital, chain),
-      cost: `$${capital} of capital and about $${gas} of gas`,
-      time: '15 minutes to set up',
+      action: coreAction(p, capital, chain),
+      cost_usd: coreCost,
+      minutes: 15,
+      capital_usd: capital,
+      basis: `${gasBasis(chain)} + ${COST_ASSUMPTIONS.swap_fee_pct}% swap fee`,
     },
     {
-      text: recurringAction(p),
-      cost: 'about $2 of gas a week',
-      time: '10 minutes a week',
+      action: recurringAction(p),
+      cost_usd: weeklyGas,
+      minutes: 10,
+      capital_usd: 10,
+      basis: `weekly tx gas: ${gasBasis(chain)}`,
     },
     {
-      text: second !== null
-        ? `Repeat the core position once on ${second} so the same wallet shows activity on two of the protocol's chains, then hold every position for at least ${hold} days to span more than one snapshot.`
-        : `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot, and never fully withdraw between weekly actions.`,
-      cost: second !== null ? `an extra $25 of capital and about $3 of gas on ${second}` : `the $${capital} stays in the position`,
-      time: `${hold} days across snapshots`,
+      action: second !== null
+        ? `Repeat the core position once on ${second} so the same wallet shows activity on two of the protocol's chains, then hold every position for at least ${hold} days to span more than one snapshot`
+        : `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot, and never fully withdraw between weekly actions`,
+      cost_usd: second !== null ? bridgeCost : 0,
+      minutes: second !== null ? 20 : 5,
+      capital_usd: second !== null ? 25 : 0,
+      basis: second !== null ? `bridge fee flat $${COST_ASSUMPTIONS.bridge_flat_usd} + ${gasBasis(second)}` : 'no tx; holding only',
     },
     {
-      text: `Before you unwind, open the protocol's own points or rewards page from its official site, confirm your wallet's score, and claim only through the link it publishes.`,
-      cost: 'no fee to check, never pay to claim',
-      time: '10 minutes to verify',
+      action: `Before you unwind, open the protocol's own points or rewards page from its official site, confirm your wallet's score, and claim only through the link it publishes`,
+      cost_usd: 0,
+      minutes: 10,
+      capital_usd: 0,
+      basis: 'no fee to check; never pay to claim',
     },
     {
-      text: `Log the wallet address, each transaction hash and the dates in a farm journal so you can repeat the position or unwind it after any token event.`,
-      cost: 'nothing but the log',
-      time: '5 minutes per entry',
+      action: `Log the wallet address, each transaction hash and the dates in a farm journal so you can repeat the position or unwind it after any token event`,
+      cost_usd: 0,
+      minutes: 5,
+      capital_usd: 0,
+      basis: 'manual record keeping',
     },
   ];
+}
+
+export function farmPlan(p: SnapshotProtocol, age: number | null): StructuredFarmPlan {
+  const steps = farmSteps(p, age);
+  return { steps, totals: planTotals(steps) };
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live view. */
@@ -543,8 +678,12 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** A board row's compact form for data.js, with the farm plan generated in the page. */
-export function radarRow(row: BoardRow): RadarRow {
+/** A board row's compact form for data.js, including structured farm plan. */
+export function radarRow(row: BoardRow, snapshot: Snapshot): RadarRow {
+  const p: SnapshotProtocol = {
+    slug: row.slug, name: row.name, category: row.category, chains: row.chains, tvl_usd: row.tvl_usd,
+    change_7d: row.change_7d, mcap_usd: row.mcap_usd, listed_at: row.listed_at, gecko_id: row.gecko_id, symbol: row.symbol,
+  };
   return {
     rank: row.rank,
     slug: row.slug,
@@ -564,15 +703,140 @@ export function radarRow(row: BoardRow): RadarRow {
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
+    farm_plan: farmPlan(p, row.age_days),
+  };
+}
+
+function trainingMultiples(train: SnapshotProtocol[], model: ModelConstants = MODEL): { lookup: Map<string, { used: number; source: string; peers: number }>; globalMedian: number } {
+  const byCat = tokenMultiples(train);
+  const all = [...byCat.values()].flat();
+  const globalMedian = all.length > 0 ? medianOf(all) : 1;
+  const clamp = (m: number): number => Math.min(model.mult_max, Math.max(model.mult_min, m));
+  const lookup = new Map<string, { used: number; source: string; peers: number }>();
+  for (const [category, ratios] of byCat.entries()) {
+    if (ratios.length >= model.min_peers) {
+      lookup.set(category, { used: clamp(medianOf(ratios)), source: `category median (n=${ratios.length})`, peers: ratios.length });
+    }
+  }
+  return { lookup, globalMedian };
+}
+
+function predictMcap(p: SnapshotProtocol, lookup: Map<string, { used: number; source: string; peers: number }>, globalMedian: number, model: ModelConstants = MODEL): number {
+  const { used } = multipleFor(p.category, lookup, globalMedian, model);
+  return p.tvl_usd * used;
+}
+
+function mdape(errors: number[]): number {
+  return errors.length ? medianOf(errors) : 0;
+}
+
+function evalSplit(test: SnapshotProtocol[], train: SnapshotProtocol[], model: ModelConstants = MODEL): { mdape: number; within_2x: number; per_category: ValidationCategory[] } {
+  const { lookup, globalMedian } = trainingMultiples(train, model);
+  const apes: number[] = [];
+  const within: number[] = [];
+  const byCat = new Map<string, number[]>();
+  for (const p of test) {
+    const pred = predictMcap(p, lookup, globalMedian, model);
+    const actual = p.mcap_usd!;
+    const ape = Math.abs(pred - actual) / Math.max(actual, 1);
+    apes.push(ape);
+    const ratio = pred / Math.max(actual, 1);
+    within.push(Math.abs(Math.log2(ratio)) <= 1 ? 1 : 0);
+    const key = p.category ?? 'Uncategorized';
+    const list = byCat.get(key) ?? [];
+    list.push(ape);
+    byCat.set(key, list);
+  }
+  const per_category = [...byCat.entries()]
+    .filter(([, v]) => v.length >= 3)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([category, v]) => ({ category, test_n: v.length, mdape: round6(mdape(v)) }));
+  return {
+    mdape: round6(mdape(apes)),
+    within_2x: round6(within.length ? within.reduce((a, b) => a + b, 0) / within.length : 0),
+    per_category,
+  };
+}
+
+export function buildValidation(snapshot: Snapshot, model: ModelConstants = MODEL): ValidationReport {
+  const usable = snapshot.protocols.filter(isUsableTokenized).sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+  const tokenized_total = snapshot.protocols.filter((p) => p.mcap_usd !== null).length;
+
+  // Split A: stratified holdout by category, hash(slug) mod 4 == 0, only categories with >=4 tokenized members take part.
+  const byCat = new Map<string, SnapshotProtocol[]>();
+  for (const p of usable) {
+    const k = p.category ?? 'Uncategorized';
+    const l = byCat.get(k) ?? [];
+    l.push(p);
+    byCat.set(k, l);
+  }
+  const aTrain: SnapshotProtocol[] = [];
+  const aTest: SnapshotProtocol[] = [];
+  for (const [cat, list] of [...byCat.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+    if (list.length < 4) continue;
+    for (const p of list) {
+      if (fnv1a(p.slug) % 4 === 0) aTest.push(p); else aTrain.push(p);
+    }
+  }
+  const aEval = evalSplit(aTest, aTrain, model);
+  const splitA: ValidationSplit = {
+    name: 'A_stratified_hash',
+    description: 'Within each category with >=4 tokenized members, test when FNV-1a(slug) mod 4 == 0, else train.',
+    usable_tokenized: usable.length,
+    train_n: aTrain.length,
+    test_n: aTest.length,
+    mdape: aEval.mdape,
+    within_2x: aEval.within_2x,
+    per_category: aEval.per_category,
+  };
+
+  // Split B: size holdout, sort all usable by TVL desc; top 25% test, rest train.
+  const byTvl = [...usable].sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const bTestN = Math.max(1, Math.floor(byTvl.length * 0.25));
+  const bTest = byTvl.slice(0, bTestN);
+  const bTrain = byTvl.slice(bTestN);
+  const bEval = evalSplit(bTest, bTrain, model);
+  const splitB: ValidationSplit = {
+    name: 'B_size_top25',
+    description: 'All usable tokenized protocols sorted by TVL desc; top 25% test, remaining 75% train.',
+    usable_tokenized: usable.length,
+    train_n: bTrain.length,
+    test_n: bTest.length,
+    mdape: bEval.mdape,
+    within_2x: bEval.within_2x,
+    per_category: bEval.per_category,
+  };
+
+  return {
+    tokenized_total,
+    tokenized_usable: usable.length,
+    splits: [splitA, splitB],
+    farm_costs: { plan_count: 0, median_all_in_cost_usd: 0, median_total_minutes: 0, every_plan_itemized: true },
+    assumptions: COST_ASSUMPTIONS,
+  };
+}
+
+export function farmCostSummary(rows: RadarRow[]): FarmCostSummary {
+  const costs = rows.map((r) => r.farm_plan.totals.total_cost_usd).sort((a, b) => a - b);
+  const mins = rows.map((r) => r.farm_plan.totals.total_minutes).sort((a, b) => a - b);
+  const itemized = rows.every((r) => r.farm_plan.steps.length >= 3 && r.farm_plan.steps.every((s) => typeof s.basis === 'string' && s.basis.length > 0));
+  return {
+    plan_count: rows.length,
+    median_all_in_cost_usd: round6(costs.length ? medianOf(costs) : 0),
+    median_total_minutes: round6(mins.length ? medianOf(mins) : 0),
+    every_plan_itemized: itemized,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
-export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
+export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData; validation: ValidationReport } {
   const board = buildBoard(snapshot, model);
   const { table, globalMedian } = buildMultiples(snapshot.protocols, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const rows = board.map((r) => radarRow(r, snapshot));
+  const validation = buildValidation(snapshot, model);
+  validation.farm_costs = farmCostSummary(rows);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -585,10 +849,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: live.length,
     global_median: round4(globalMedian),
     multiples: table,
-    rows: board.map(radarRow),
+    rows,
     live,
+    validation,
   };
-  return { board, radar };
+  return { board, radar, validation };
 }
 
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */
